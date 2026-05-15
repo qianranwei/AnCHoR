@@ -113,7 +113,7 @@ generate_sim_data <- function(
   type <- match.arg(type)
 
   # ==========================================
-  # 阶段 1: 生成底层生物学分布参数 (受 seed_params 控制)
+  # Step 1: Generating Underlying Biological Distribution Parameters
   # ==========================================
   set.seed(seed_params)
 
@@ -135,9 +135,8 @@ generate_sim_data <- function(
   }
 
   # ==========================================
-  # 阶段 2: 分配细胞坐标、类别及生成表达量 (受 seed_counts 控制)
+  # Step 2: Assigning Cell Coordinates, Categories, and Generating Expression Levels
   # ==========================================
-  # 截断之前的随机状态，启用新的随机种子
   set.seed(seed_counts)
 
   x_coords <- numeric(n_cells)
@@ -145,7 +144,7 @@ generate_sim_data <- function(
   cell_labels <- integer(n_cells)
 
   if (type == "st") {
-    # 网格布局与 Voronoi 空间域分配
+    # Grid Layout and Voronoi Spatial Domain Assignment
     grid_dim <- ceiling(sqrt(n_cells))
     grid_points <- expand.grid(x = 1:grid_dim, y = 1:grid_dim)
 
@@ -162,11 +161,10 @@ generate_sim_data <- function(
       cell_labels[i] <- which.min(dists)
     }
   } else {
-    # 随机分配单细胞的类别
+    # Randomly Assigning Single-Cell Categories
     cell_labels <- sample(1:n_clusters, n_cells, replace = TRUE)
   }
 
-  # 依据细胞被分配的类别，逐个生成表达量
   i_idx <- integer()
   j_idx <- integer()
   x_val <- numeric()
@@ -175,7 +173,6 @@ generate_sim_data <- function(
     current_cluster <- cell_labels[j]
     cell_mu <- cluster_mu[, current_cluster]
 
-    # rnbinom 的生成现在受 seed_counts 约束
     counts <- stats::rnbinom(n = n_genes, size = base_size, mu = cell_mu)
     nonzero_idx <- which(counts > 0)
 
@@ -195,7 +192,7 @@ generate_sim_data <- function(
   )
 
   # ==========================================
-  # 阶段 3: 构建 Seurat V4 对象 (纯格式打包，无随机过程)
+  # Step 3: Constructing the Seurat Object
   # ==========================================
   cell_metadata <- data.frame(
     True_Cluster = paste0("Class_", cell_labels),
