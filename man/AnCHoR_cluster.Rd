@@ -12,14 +12,23 @@ AnCHoR_cluster(
   st_nn_means = TRUE,
   st_mean_num = 7,
   anchor_feature = "Expr",
-  anchor_layers = 10,
+  anchor_layers = NULL,
   anchor_knn = NULL,
   anchor_quantile = 0.1,
   expr_bg_distance = "cosine",
   SRIBG = TRUE,
   wbg = 0.8,
   seed = 123,
-  refine_label_num = 30
+  refine_label_num = 30,
+  anchor_method = c("BKHK_density", "BKHK"),
+  objective = c("anchor_degree", "original", "anchor_degree_row"),
+  degree_alpha = 0.5,
+  optimizer = c("coordinate_descent", "ils", "pairwise"),
+  ils_trials = 10L,
+  initialization = c("spectral", "random"),
+  spatial_graph = NULL,
+  spatial_grid = NULL,
+  spatial_lattice = c("visium", "square")
 )
 }
 \arguments{
@@ -31,13 +40,17 @@ AnCHoR_cluster(
 
 \item{pca_num}{the number of PCA used to cluster.}
 
-\item{st_nn_means}{spatial nearest neighber means.}
+\item{st_nn_means}{Apply the original spatial averaging before anchor selection.
+The neighborhood-expression graph mode uses unsmoothed spot PCA scores for
+anchor selection and the self-expression graph.}
 
 \item{st_mean_num}{the number of adjacent spots included when calculating local mean expression}
 
 \item{anchor_feature}{select the feature used to select anchor, "Expr" for gene expression, "coord" for spatial coordinate, default is "Expr".}
 
-\item{anchor_layers}{setting n layers will get 2^n anchors.}
+\item{anchor_layers}{Number of BKHK layers, with 2^k anchors for k layers.
+By default, k is round(0.5 * log2(number of cells)). The effective number
+of layers is capped at 10 and keeps at least two cells per leaf.}
 
 \item{anchor_knn}{neighbor anchor number in bipartite graph.}
 
@@ -45,13 +58,61 @@ AnCHoR_cluster(
 
 \item{expr_bg_distance}{the distance method for construct bipartite graph from gene expression, it could be either "euclidean" or "pearson".}
 
-\item{SRIBG}{logical, TRUE for integrating spatial bipartite graph, FALSE for not.}
+\item{SRIBG}{In the original spatial workflow, whether to fuse the expression
+graph with the spatial-distance graph.}
 
-\item{wbg}{weight of gene expression in weight bipartite_graph.}
+\item{wbg}{Weight of the self-expression graph in the fusion. Defaults to
+0.5 in neighborhood-expression mode and 0.8 in spatial-distance mode.}
 
 \item{seed}{random seed, default 123.}
 
 \item{refine_label_num}{refine label for spatial}
+
+\item{anchor_method}{Anchor selection method. The default, "BKHK_density",
+refines the BKHK anchors in expression feature space using 10 nearest
+neighbors and replaces at most 10% of the anchors, rounded down.
+Use "BKHK" for the original anchor selection.}
+
+\item{objective}{Anchor label objective. The default, "anchor_degree",
+scales the graph Gram matrix by inverse square roots of anchor degrees
+during optimization. Use "original" for the original AnCHoR objective.
+Both modes decode cell memberships using the original graph.
+"anchor_degree_row" scales graph columns by anchor degree and then
+renormalizes each row, using that graph for optimization and decoding.}
+
+\item{degree_alpha}{Anchor degree exponent between 0 and 1 for
+"anchor_degree_row". Defaults to 0.5.}
+
+\item{optimizer}{Anchor label optimizer. The default, "coordinate_descent",
+runs coordinate descent once. "ils" starts from that solution and tries
+perturbing about 3\% of the anchors before rerunning coordinate descent.
+"pairwise" starts from coordinate descent and searches for improving
+exchanges or joint moves among strongly linked anchor pairs.}
+
+\item{ils_trials}{Number of perturbation trials for "ils". Defaults to 10.}
+
+\item{initialization}{Anchor label initialization. The default, "spectral",
+clusters the row-normalized leading eigenvectors of the objective Gram
+matrix with K-means. It uses n.clusters up to the number of anchors.
+"random" uses the original random anchor labels.}
+
+\item{spatial_graph}{Spatial graph mode. \code{"neighbor_expression"} averages the
+PCA scores of immediately adjacent spots and builds a second
+expression graph using the same anchors. \code{"coordinate"} uses the original
+spatial-distance graph and \code{"none"} uses one expression graph. With \code{NULL},
+standard Visium objects, objects with a supplied grid, and square arrays
+use neighborhood-expression fusion by default.
+Explicit use of \code{st_nn_means}, \code{st_mean_num}, \code{SRIBG} or \code{wbg} with
+\code{spatial_graph = NULL} retains the original workflow and argument meanings.}
+
+\item{spatial_grid}{Data frame of integer array positions with columns
+\code{array_row} and \code{array_col}. Identify spots with a \code{barcode} column or
+row names. Coordinates in Seurat metadata can be used in place of this
+argument. The Visium workflow can also obtain positions from the image.}
+
+\item{spatial_lattice}{Array geometry. \code{"visium"} uses the original Visium
+six-neighbor ring. \code{"square"} uses the eight surrounding grid positions,
+including diagonals, and requires array positions but no Seurat image.}
 }
 \value{
 A Seurat object

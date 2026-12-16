@@ -91,11 +91,28 @@ BalancedKM_with_one_XX <- function(X, ratio = 0.5, InitF = NULL, seed = NULL) {
 }
 
 
-hKM <- function(X, k, seed = NULL) {
+resolve_bkhk_layers <- function(n_cells, layers = NULL) {
+  if (!is.numeric(n_cells) || length(n_cells) != 1L || !is.finite(n_cells) ||
+      n_cells < 4L || n_cells != floor(n_cells)) {
+    stop("BKHK requires at least four cells")
+  }
+  if (is.null(layers)) {
+    layers <- round(0.5 * log2(n_cells))
+  }
+  if (!is.numeric(layers) || length(layers) != 1L || !is.finite(layers) ||
+      layers < 1L || layers != floor(layers)) {
+    stop("BKHK layers must be a positive integer")
+  }
+  # Each leaf needs at least two cells for representative selection.
+  as.integer(min(layers, 10L, floor(log2(n_cells)) - 1L))
+}
+
+hKM <- function(X, k = NULL, seed = NULL) {
   # X must be a standard matrix; sparse matrix classes are not supported
   # k represents the number of hierarchical layers
   d <- nrow(X) # Number of dimensions (features)
   n <- ncol(X) # Number of samples (observations)
+  k <- resolve_bkhk_layers(n, k)
   y <- rep(1, n) # Initialize all samples with a single starting label
   for (i in 1:k) {
     centres <- matrix(nrow = d, ncol = 2^i)
@@ -122,4 +139,68 @@ select_anchor <- function(X, y, centres) {
     anchors[i] <- id[which.min(d)]
   }
   return(anchors)
+}
+
+# Refine an existing anchor set in feature space (features x cells).
+replace_anchors_by_density <- function(X, anchors, k = 10L,
+                                       replacement_fraction = 0.1,
+                                       protect_isolated = TRUE,
+                                       epsilon = 1e-8) {
+  if (!is.matrix(X) || !is.numeric(X) || !nrow(X) || any(!is.finite(X))) {
+    stop("X must be a finite numeric feature-by-cell matrix")
+  }
+  n <- ncol(X)
+  if (!is.numeric(anchors) || !length(anchors) || any(!is.finite(anchors)) ||
+      any(anchors != floor(anchors) | anchors < 1L | anchors > n) ||
+      anyDuplicated(anchors)) {
+    stop("anchors must contain unique cell indices")
+  }
+  if (length(k) != 1L || !is.finite(k) || k < 1L || k != floor(k)) {
+    stop("k must be a positive integer")
+  }
+  if (length(replacement_fraction) != 1L || !is.finite(replacement_fraction) ||
+      replacement_fraction < 0 || replacement_fraction > 1) {
+    stop("replacement_fraction must be between 0 and 1")
+  }
+  if (!is.logical(protect_isolated) || length(protect_isolated) != 1L ||
+      is.na(protect_isolated) || length(epsilon) != 1L ||
+      !is.finite(epsilon) || epsilon <= 0) {
+    stop("protect_isolated must be TRUE or FALSE, and epsilon must be positive")
+  }
+
+  limit <- floor(length(anchors) * replacement_fraction)
+  if (limit == 0L || length(anchors) < 2L || length(anchors) == n) {
+    return(anchors)
+  }
+
+  cells <- t(X)
+  cell_ids <- seq_len(n)
+  k <- min(k, n - 1L)
+  neighbors <- RANN::nn2(cells, k = k + 1L)
+  first_k <- seq_len(k)
+  self_included <- rowSums(neighbors$nn.idx[, first_k, drop = FALSE] == cell_ids) > 0L
+  # The self-distance is zero. If it occupied a slot, include the extra neighbor.
+  distance_sum <- rowSums(neighbors$nn.dists[, first_k, drop = FALSE]) +
+    self_included * neighbors$nn.dists[, k + 1L]
+  density <- 1 / (distance_sum / k + epsilon)
+
+  for (step in seq_len(limit)) {
+    nearest <- RANN::nn2(cells[anchors, , drop = FALSE], query = cells, k = 2L)
+    delta <- nearest$nn.dists[, 1L]
+    self_rows <- anchors[anchors[nearest$nn.idx[anchors, 1L]] == anchors]
+    delta[self_rows] <- nearest$nn.dists[self_rows, 2L]
+    score <- density * delta
+
+    candidates <- setdiff(cell_ids, anchors)
+    candidate <- candidates[which.max(score[candidates])]
+    eligible <- seq_along(anchors)
+    if (protect_isolated) {
+      anchor_delta <- delta[anchors]
+      eligible <- which(anchor_delta <= stats::median(anchor_delta))
+    }
+    replace_at <- eligible[which.min(score[anchors[eligible]])]
+    if (score[candidate] <= score[anchors[replace_at]]) break
+    anchors[replace_at] <- candidate
+  }
+  anchors
 }

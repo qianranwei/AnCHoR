@@ -81,17 +81,30 @@ construct_bipartite_graph <- function(
       threshold[threshold < 0] <- 0
     } # 如果存在负相关，删除负相关的部分
 
+    # A spot with no positive similarity still needs an anchor to be decoded.
+    # Share its weight across the anchors with the largest signed similarity.
+    no_positive <- which(rowSums(mat > 0) == 0L)
+    strongest <- mat[no_positive, , drop = FALSE]
     mat[mat < threshold] <- 0
+    if (length(no_positive)) {
+      mat[no_positive, ] <- strongest == matrixStats::rowMaxs(strongest)
+    }
     bgm <- mat / rowSums(mat)
   }
 
   return(bgm) # bgm: Bipartite Graph Matrix
 }
 
-anchor_optimize <- function(B, U0) {
+anchor_optimize <- function(B, U0,
+                            objective = c("original", "anchor_degree", "anchor_degree_row"),
+                            degree_alpha = 0.5,
+                            optimizer = c("coordinate_descent", "ils", "pairwise"),
+                            ils_trials = 10L,
+                            initialization = c("provided", "spectral"),
+                            n_clusters = ncol(U0)) {
   # Input
   # B   anchor graph n*m
-  # U0  is the initial label matrix m*c
+  # U0  is the initial label matrix m*c, or NULL with an explicit spectral cluster count.
 
   # Output
   # y     is the label vector of n samples n*1
@@ -101,20 +114,100 @@ anchor_optimize <- function(B, U0) {
   # obj   is the objective function value
   # The code is translated by GPT-4
 
-  n <- nrow(B)
-  m <- ncol(B)
-  U <- U0
+  objective <- match.arg(objective)
+  optimizer <- match.arg(optimizer)
+  initialization <- match.arg(initialization)
+  normalize_degree <- objective != "original"
+  if (normalize_degree) {
+    degree <- colSums(B)
+    if (any(!is.finite(degree) | degree < 0)) {
+      stop("Anchor degrees must be finite and nonnegative")
+    }
+  }
+  if (objective == "anchor_degree_row") {
+    if (!is.numeric(degree_alpha) || length(degree_alpha) != 1L ||
+        !is.finite(degree_alpha) || degree_alpha < 0 || degree_alpha > 1) {
+      stop("degree_alpha must be a number between 0 and 1")
+    }
+    B <- sweep(B, 2L, (degree + 1e-8)^degree_alpha, "/")
+    row_total <- rowSums(B)
+    if (any(!is.finite(row_total) | row_total <= 0)) {
+      stop("Anchor degree and row normalization requires a positive weight sum for every cell")
+    }
+    B <- B / row_total
+  }
+  BBB <- 2 * (t(B) %*% B)
+  if (objective == "anchor_degree") {
+    # Scale the Gram matrix on both sides without making a second dense graph.
+    degree_scale <- sqrt(degree + 1e-8)
+    BBB <- sweep(sweep(BBB, 1L, degree_scale, "/"), 2L, degree_scale, "/")
+  }
+  XX <- diag(BBB) / 2
+  if (initialization == "spectral") {
+    U0 <- anchor_spectral_labels(BBB / 2, n_clusters)
+  }
+  clamp_squared_norm <- normalize_degree || optimizer != "coordinate_descent"
+  fit <- anchor_coordinate_descent(BBB, XX, U0, clamp_squared_norm)
+  if (optimizer == "ils") {
+    fit <- anchor_iterated_local_search(BBB, XX, fit, ils_trials)
+  }
+  if (optimizer == "pairwise") {
+    fit <- anchor_pairwise_search(BBB, XX, fit)
+  }
 
-  # store once
+  FM <- B %*% fit$U # Decode with the row-normalized graph only in anchor_degree_row mode.
+  result <- list(y = apply(FM, 1, which.max), label = fit$label, U = fit$U,
+                 iter = fit$iter, obj = fit$obj, FM = FM, p = matrixStats::rowMaxs(FM))
+  if (optimizer == "ils") {
+    result$ils <- fit$ils
+  }
+  if (optimizer == "pairwise") {
+    result$pairwise <- fit$pairwise
+  }
+  result
+}
+
+anchor_spectral_labels <- function(S, classes) {
+  m <- nrow(S)
+  if (classes == 1L) return(matrix(1, nrow = m, ncol = 1L))
+  if (classes == m) return(diag(m))
+
+  vectors <- NULL
+  if (requireNamespace("RSpectra", quietly = TRUE)) {
+    vectors <- tryCatch(
+      RSpectra::eigs_sym(S, k = classes, which = "LA",
+                         opts = list(initvec = stats::rnorm(m)))$vectors,
+      error = function(e) NULL
+    )
+  }
+  if (is.null(vectors) || ncol(vectors) != classes) {
+    vectors <- eigen(S, symmetric = TRUE)$vectors[, seq_len(classes), drop = FALSE]
+  }
+  embedding <- vectors / pmax(sqrt(rowSums(vectors^2)), 1e-10)
+  centers <- min(classes, sum(!duplicated(embedding, MARGIN = 1L)))
+  labels <- if (centers == 1L) {
+    rep(1L, m)
+  } else {
+    stats::kmeans(embedding, centers = centers, nstart = 10L, iter.max = 100L)$cluster
+  }
+  if (centers < classes) {
+    # A repeated embedding can seed an extra class without emptying its group.
+    extra <- seq.int(centers + 1L, classes)
+    labels[which(duplicated(labels))[seq_along(extra)]] <- extra
+  }
+  U <- matrix(0, nrow = m, ncol = classes)
+  U[cbind(seq_len(m), labels)] <- 1
+  U
+}
+
+anchor_coordinate_descent <- function(BBB, XX, U, clamp_squared_norm) {
+  m <- nrow(U)
   aa <- colSums(U)
   label <- apply(U, 1, which.max)
-  BBB <- 2 * (t(B) %*% B)
-  XX <- diag(BBB) / 2
   BBUU <- BBB %*% U # BBUU(i, :) bh'Bul
   ybby <- diag(t(U) %*% BBUU / 2)
 
   # compute Initial objective function value
-  Label0 <- apply(B %*% U0, 1, which.max)
   obj <- sum(ybby^(1 / 2))
 
   for (iter in 1:30) {
@@ -126,6 +219,11 @@ anchor_optimize <- function(B, U0) {
 
       V2 <- ybby + (BBUU[i, ] + XX[i]) * (1 - U[i, ])
       V1 <- ybby - (BBUU[i, ] - XX[i]) * U[i, ]
+      if (clamp_squared_norm) {
+        # These are squared norms. Avoid negative values from cancellation.
+        V2 <- pmax(V2, 0)
+        V1 <- pmax(V1, 0)
+      }
       delta <- sqrt(V2) - sqrt(V1)
       q <- which.max(delta)
 
@@ -149,17 +247,53 @@ anchor_optimize <- function(B, U0) {
     }
   }
 
-  FM <- B %*% U # membership matrix F
-  y <- apply(FM, 1, which.max)
-  membership <- matrixStats::rowMaxs(FM)
+  list(label = label, U = U, iter = iter, obj = obj)
+}
 
-  return(list(
-    y = y,
-    label = label,
-    U = U,
-    iter = iter,
-    obj = obj,
-    FM = FM,
-    p = membership
-  ))
+anchor_iterated_local_search <- function(BBB, XX, best, trials) {
+  if (!is.numeric(trials) || length(trials) != 1L || !is.finite(trials) ||
+      trials < 0 || trials != floor(trials)) {
+    stop("ils_trials must be a nonnegative integer")
+  }
+  objective_value <- function(U) sum(sqrt(pmax(colSums(U * (BBB %*% U)) / 2, 0)))
+  best_value <- objective_value(best$U)
+  best_trace <- best_value
+  accepted <- 0L
+  total_iterations <- best$iter
+  m <- nrow(best$U)
+  classes <- ncol(best$U)
+  perturbations <- max(1L, ceiling(0.03 * m))
+
+  if (classes > 1L && classes < m) {
+    for (trial in seq_len(trials)) {
+      perturbed <- best$U
+      counts <- colSums(perturbed)
+      movable <- which(counts[best$label] > 1L)
+      chosen <- movable[sample.int(length(movable), min(perturbations, length(movable)))]
+      for (i in chosen) {
+        from <- best$label[i]
+        if (counts[from] == 1L) next
+        to <- sample.int(classes - 1L, 1L)
+        to <- to + (to >= from)
+        perturbed[i, from] <- 0
+        perturbed[i, to] <- 1
+        counts[from] <- counts[from] - 1L
+        counts[to] <- counts[to] + 1L
+      }
+
+      candidate <- anchor_coordinate_descent(BBB, XX, perturbed, clamp_squared_norm = TRUE)
+      total_iterations <- total_iterations + candidate$iter
+      value <- objective_value(candidate$U)
+      if (value > best_value + 1e-10) {
+        best <- candidate
+        best_value <- value
+        accepted <- accepted + 1L
+      }
+      best_trace <- c(best_trace, best_value)
+    }
+  }
+
+  best$ils <- list(best_objective = best_trace, accepted = accepted,
+                   total_iterations = total_iterations)
+  best
 }

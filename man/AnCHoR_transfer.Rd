@@ -4,7 +4,13 @@
 \alias{AnCHoR_transfer}
 \title{Reference-based Label Transfer via AnCHoR}
 \usage{
-AnCHoR_transfer(seu_obj_1, seu_obj_2, metaname = "AnCHoR_cluster")
+AnCHoR_transfer(
+  seu_obj_1,
+  seu_obj_2,
+  metaname = "AnCHoR_cluster",
+  query_is_normalized = FALSE,
+  anchor_quantile = 0.5
+)
 }
 \arguments{
 \item{seu_obj_1}{Seurat object with AnCHoR results.}
@@ -12,6 +18,13 @@ AnCHoR_transfer(seu_obj_1, seu_obj_2, metaname = "AnCHoR_cluster")
 \item{seu_obj_2}{Another Seurat object of new data.}
 
 \item{metaname}{The column used to predict from seu_obj_1.}
+
+\item{query_is_normalized}{Whether the query assay already contains normalized
+expression in its data layer.}
+
+\item{anchor_quantile}{Fraction of reference anchors considered for each
+query observation, ranked by cosine similarity. Must be in (0, 1] and
+defaults to 0.5. Nonpositive similarities are handled by the graph builder.}
 }
 \value{
 A Seurat object
